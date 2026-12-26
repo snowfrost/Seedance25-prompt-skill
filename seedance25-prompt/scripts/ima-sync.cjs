@@ -4,16 +4,9 @@
 /**
  * ima 知识库上传（备用 API 通道）— 每日电影精读同步用
  *
- * 用途：把蒸馏归档 md 上传到 ima 知识库「影视」→「每日电影精读」文件夹。
- * 背景：ima-mcp 工具长期不可用（ToolSearch 检索不到），统一走 ima-skill 备用 API。
- *
- * 用法：
- *   node ima-sync.cjs --file <md 绝对路径> --title <知识库内标题> [--folder <folder_id>]
- *
- * 默认目标：
- *   knowledge_base_id = Lk9MIH6zn9v9kF0NMKfO39i_7qD8Wjm-LFWRi8cgK9U=   （★注意：不是任务说明里的数字 ID，那个会报 220004）
- *   folder_id         = folder_7497818075835637
- *   凭证              = ~/.config/ima/client_id + ~/.config/ima/api_key
+ * 仅在用户批准同步及目标位置后执行。
+ * node ima-sync.cjs --file archive.md --title Title --kb ID --folder ID
+ * Credentials: ~/.config/ima/client_id and ~/.config/ima/api_key
  *
  * 链路：preflight-check.cjs → check_repeated_names → create_media → cos-upload.cjs → add_knowledge
  *
@@ -30,15 +23,18 @@
 const fs = require('fs');
 const { spawnSync } = require('child_process');
 
-const HOME = process.env.USERPROFILE ? process.env.USERPROFILE.replace(/\\/g, '/') : 'C:/Users/snowf';
-const SKILL = HOME + '/.workbuddy/skills/ima-skill/knowledge-base/scripts';
-const DEFAULT_KB = 'Lk9MIH6zn9v9kF0NMKfO39i_7qD8Wjm-LFWRi8cgK9U=';
-const DEFAULT_FOLDER = 'folder_7497818075835637';
+const path = require('node:path');
+const HOME = require('node:os').homedir();
+const SKILL = process.env.IMA_SCRIPTS || path.join(HOME, '.workbuddy/skills/ima-skill/knowledge-base/scripts');
 
 function parseArgs(argv) {
   const out = {};
   for (let i = 2; i < argv.length; i += 2) {
-    if (!argv[i].startsWith('--')) continue;
+    if (!['--file','--title','--folder','--kb'].includes(argv[i]) ||
+        !argv[i+1]?.trim() || argv[i+1].startsWith('--') || Object.hasOwn(out, argv[i].slice(2))) {
+      console.error('Invalid or duplicate argument');
+      process.exit(1);
+    }
     out[argv[i].replace(/^--/, '')] = argv[i + 1];
   }
   return out;
@@ -47,20 +43,28 @@ function parseArgs(argv) {
 const args = parseArgs(process.argv);
 const FILE = args.file;
 const TITLE = args.title;
-const KB = args.kb || DEFAULT_KB;
-const FOLDER = args.folder || DEFAULT_FOLDER;
+const KB = (args.kb || process.env.IMA_KB || '').trim();
+const FOLDER = (args.folder || process.env.IMA_FOLDER || '').trim();
 
-if (!FILE || !TITLE) {
-  console.error('Usage: node ima-sync.cjs --file <path> --title <title> [--folder <folder_id>] [--kb <kb_id>]');
+if (!FILE || !TITLE || !KB || !FOLDER || !fs.statSync(FILE, {throwIfNoEntry: false})?.isFile()) {
+  console.error('Usage: node ima-sync.cjs --file <path> --title <title> --kb <kb_id> --folder <folder_id>');
   process.exit(1);
 }
 
-const clientId = fs.readFileSync(HOME + '/.config/ima/client_id', 'utf8').trim();
-const apiKey = fs.readFileSync(HOME + '/.config/ima/api_key', 'utf8').trim();
+function credential(name) {
+  try {
+    const value = fs.readFileSync(path.join(HOME, '.config/ima', name), 'utf8').trim();
+    if (value) return value;
+  } catch {}
+  console.error('Missing ima credentials');
+  process.exit(1);
+}
+const clientId = credential('client_id');
+const apiKey = credential('api_key');
 
 async function api(ep, body) {
   const r = await fetch('https://ima.qq.com/openapi/wiki/v1/' + ep, {
-    method: 'POST',
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(30000),
     headers: {
       'ima-openapi-clientid': clientId,
       'ima-openapi-apikey': apiKey,
@@ -68,26 +72,31 @@ async function api(ep, body) {
     },
     body: JSON.stringify(body),
   });
+  if (!r.ok) throw new Error('HTTP');
   return r.json();
 }
 
 (async () => {
   // 1. preflight（校验类型/大小，并抽出 create_media 所需元数据）
-  const pf = spawnSync('node', [SKILL + '/preflight-check.cjs', '--file', FILE], { encoding: 'utf8' });
-  if (pf.status !== 0) { console.error('[preflight] 脚本执行失败', pf.stderr); process.exit(1); }
-  let info;
-  try { info = JSON.parse(pf.stdout); } catch (e) { console.error('[preflight] 输出非 JSON', pf.stdout); process.exit(1); }
-  console.log('[preflight]', JSON.stringify(info));
-  if (!info.pass) { console.error('PREFLIGHT FAIL:', info.reason || info); process.exit(1); }
+  const pf = spawnSync(process.execPath, [path.join(SKILL, 'preflight-check.cjs'), '--file', FILE],
+                       { encoding: 'utf8', timeout: 30000 });
+  if (pf.status !== 0) throw new Error('preflight');
+  const info = JSON.parse(pf.stdout);
+  if (!info.pass || !info.file_name || !info.media_type || !info.content_type || !info.file_ext ||
+      !(info.file_size > 0) || fs.realpathSync(FILE) !== fs.realpathSync(info.file_path)) {
+    throw new Error('invalid file metadata');
+  }
 
   // 2. 同名检查
+  const names = [...new Set([info.file_name, TITLE])];
   const chk = await api('check_repeated_names', {
-    knowledge_base_id: KB,
-    folder_id: FOLDER,
-    params: [{ name: info.file_name, media_type: info.media_type }],
+    knowledge_base_id: KB, folder_id: FOLDER,
+    params: names.map(name => ({ name, media_type: info.media_type })),
   });
-  if (chk.code !== 0) { console.error('CHECK FAIL:', JSON.stringify(chk)); process.exit(1); }
-  const dup = ((chk.data && chk.data.results) || []).some((r) => r.is_repeated === true);
+  const rows = chk.data?.results;
+  if (chk.code !== 0 || !Array.isArray(rows) || rows.length !== names.length ||
+      rows.some(r => typeof r.is_repeated !== 'boolean')) throw new Error('duplicate check');
+  const dup = rows.some(r => r.is_repeated);
   console.log('[is_repeated]', dup);
   if (dup) { console.log('SKIP: 同名文件已存在，跳过上传'); process.exit(0); }
 
@@ -99,25 +108,24 @@ async function api(ep, body) {
     knowledge_base_id: KB,
     file_ext: info.file_ext,
   });
-  if (cm.code !== 0) { console.error('CREATE_MEDIA FAIL:', JSON.stringify(cm)); process.exit(1); }
+  if (cm.code !== 0) throw new Error('create media');
   const mediaId = cm.data.media_id;
   const cred = cm.data.cos_credential;
 
   // 4. 传 COS
-  const up = spawnSync('node', [
-    SKILL + '/cos-upload.cjs',
-    '--file', info.file_path,
-    '--secret-id', cred.secret_id,
-    '--secret-key', cred.secret_key,
-    '--token', cred.token,
-    '--bucket', cred.bucket_name,
-    '--region', cred.region,
-    '--cos-key', cred.cos_key,
-    '--content-type', info.content_type,
-    '--start-time', String(cred.start_time),
-    '--expired-time', String(cred.expired_time),
-  ], { encoding: 'utf8' });
-  if (up.status !== 0) { console.error('COS FAIL:', up.stdout, up.stderr); process.exit(1); }
+  if (!mediaId || ['secret_id','secret_key','token','bucket_name','region','cos_key','start_time','expired_time']
+      .some(k => !cred?.[k])) throw new Error('incomplete upload credentials');
+  // Keep transient secrets out of command lines and logs. Adapt argv in the child only.
+  const runner = "const args=JSON.parse(require('node:fs').readFileSync(0,'utf8'));" +
+                 "process.argv=[process.execPath,...args];require(args[0]);";
+  const args = [path.resolve(SKILL, 'cos-upload.cjs'), '--file', info.file_path,
+    '--secret-id', cred.secret_id, '--secret-key', cred.secret_key, '--token', cred.token,
+    '--bucket', cred.bucket_name, '--region', cred.region, '--cos-key', cred.cos_key,
+    '--content-type', info.content_type, '--start-time', String(cred.start_time),
+    '--expired-time', String(cred.expired_time)];
+  const up = spawnSync(process.execPath, ['-e', runner],
+    { input: JSON.stringify(args), encoding: 'utf8', timeout: 120000 });
+  if (up.status !== 0) throw new Error('COS upload');
 
   // 5. 关联进知识库（传 folder_id 落到目标文件夹）
   const ak = await api('add_knowledge', {
@@ -133,6 +141,9 @@ async function api(ep, body) {
       file_name: info.file_name,
     },
   });
-  if (ak.code !== 0) { console.error('ADD FAIL:', JSON.stringify(ak)); process.exit(1); }
-  console.log('SUCCESS media_id=' + ak.data.media_id);
-})();
+  if (ak.code !== 0) throw new Error('add knowledge');
+  console.log('SUCCESS');
+})().catch(() => {
+  console.error('Sync failed. Verify the target and existing uploads before retrying.');
+  process.exitCode = 1;
+});

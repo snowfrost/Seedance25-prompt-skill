@@ -1,5 +1,12 @@
 # Seedance 2.5 提示词工程师 Skill
 
+### 快速使用与检查
+
+只写提示词时无需任何外部服务。有素材四段，无素材省去素材描述。普通时间轴每段 3-10 秒，30 秒分 4-6 段。超长模式可延至每段 15 秒，180 秒分 12-15 段，例如 12×15 秒。节拍稿保留段数、放宽段长。模式二按连续时间块组织，免用普通段数和段长，详见 04 §9.14。所有模式按实际覆盖时长核对总时长。
+
+在仓库根目录运行 `node --test tests/contract.test.cjs` 可离线检查时间规则和模拟同步。仅在用户明确要求上传到其指定位置时，使用 `node seedance25-prompt/scripts/ima-sync.cjs --file 归档.md --title 标题 --kb 知识库ID --folder 目录ID`。需 Node 18+、本机已配置的 ima 凭据和受信任的 ima-skill 辅助脚本，路径可通过 IMA_SCRIPTS 指定。也可设置 IMA_KB 和 IMA_FOLDER。同目录文件名或标题重复均跳过。历史日记中的目录 ID 仅是过去的记录，不可作为默认目标。
+
+
 > 接收创作意图 → 输出符合 Seedance 2.5 规范的完整视频提示词
 > 整合来源：即梦官方飞书手册、文达AI 视频（摄影机篇+聚焦篇）、弗曳哥演技公式、情绪/打斗导演 skill、刺猬星球、路易斯《认识电影》、《电影语言的语法》、AI STUDIO 洋子、seedance.tv、社区实测
 > 仓库：https://github.com/snowfrost/Seedance25-prompt-skill
